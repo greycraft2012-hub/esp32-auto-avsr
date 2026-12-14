@@ -1,0 +1,8 @@
+venv/
+uploads/
+models/
+auto_avsr/
+__pycache__/
+*.mp4
+*.wav
+.DS_Store
