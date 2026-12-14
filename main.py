@@ -1,12 +1,12 @@
 import os
 import sys
 import shutil
+import platform
 import subprocess
 import cv2
 import numpy as np
 import soundfile as sf
 import torch
-import torchaudio
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from omegaconf import OmegaConf
 
@@ -56,13 +56,21 @@ cfg.transfer_encoder = False
 
 cfg_dict = AttrDict(OmegaConf.to_container(cfg, resolve=True))
 
+# Auto-detect best available hardware (NVIDIA CUDA on Colab -> Apple MPS on Mac -> CPU)
+device = torch.device(
+    "cuda" if torch.cuda.is_available()
+    else "mps" if torch.backends.mps.is_available()
+    else "cpu"
+)
+
 # Temporarily switch to REPO_DIR so TextTransform finds spm/unigram5000.model
 os.chdir(REPO_DIR)
 modelmodule = ModelModule(cfg_dict)
 modelmodule.eval()
+modelmodule = modelmodule.to(device)
 os.chdir(BASE_DIR)
 
-# 2. Pure-OpenCV replacement for LandmarksDetector
+# 2. Pure-OpenCV replacement for LandmarksDetector (works on both macOS and Linux/Colab)
 class OpenCVLandmarksDetector:
     def __init__(self):
         self.face_cascade = cv2.CascadeClassifier(
@@ -119,7 +127,7 @@ def load_video_cv2(file_path: str, target_fps: float = 25.0) -> np.ndarray:
         frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
     cap.release()
 
-    # Resample frames to 25 FPS so video length matches audio length
+    # Resample frames to 25 FPS so video frame count matches 16kHz audio
     if orig_fps > 0 and abs(orig_fps - target_fps) > 0.1 and len(frames) > 0:
         duration_sec = len(frames) / orig_fps
         target_count = int(round(duration_sec * target_fps))
@@ -128,45 +136,43 @@ def load_video_cv2(file_path: str, target_fps: float = 25.0) -> np.ndarray:
 
     return np.array(frames)
 
-
 def run_avsr_mp4(mp4_path: str) -> str:
-    # 1. Extract video frames and crop mouth ROI
+    # 1. Extract video frames at 25 FPS and crop mouth ROI
     video = load_video_cv2(mp4_path)
     landmarks = landmarks_detector(video)
     video = video_process(video, landmarks)
     video = torch.tensor(video).permute((0, 3, 1, 2))
     video = video_transform(video)
 
-    # 2. Extract 16kHz mono WAV using macOS's built-in afconvert
+    # 2. Extract 16kHz mono WAV (afconvert on macOS, ffmpeg on Linux/Colab)
     wav_path = mp4_path + ".wav"
     try:
-        subprocess.run(
-            ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", mp4_path, wav_path],
-            check=True,
-            capture_output=True
-        )
+        if platform.system() == "Darwin":
+            cmd = ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", mp4_path, wav_path]
+        else:
+            cmd = ["ffmpeg", "-y", "-i", mp4_path, "-ar", "16000", "-ac", "1", wav_path]
+        subprocess.run(cmd, check=True, capture_output=True)
         audio_data, _ = sf.read(wav_path, dtype="float32")
     finally:
         if os.path.exists(wav_path):
             os.remove(wav_path)
 
-        # Change this line:
-    # audio = torch.tensor(audio_data).unsqueeze(0)
+    # Align audio sample count strictly to video frames (640 samples per 25fps frame)
+    max_samples = video.shape[0] * 640
+    if len(audio_data) > max_samples:
+        audio_data = audio_data[:max_samples]
 
-    # To this:
     audio = torch.tensor(audio_data).unsqueeze(-1)
     audio = audio_transform(audio)
 
-
-
-    # 3. Run combined Audio-Visual inference
+    # 3. Run combined Audio-Visual inference on GPU/CPU
     with torch.no_grad():
-        transcript = modelmodule(video, audio)
+        transcript = modelmodule(video.to(device), audio.to(device))
     return transcript
 
 @app.get("/")
 def health_check():
-    return {"status": "online", "modality": "audiovisual"}
+    return {"status": "online", "modality": "audiovisual", "device": str(device)}
 
 @app.post("/predict")
 async def predict(file: UploadFile = File(...)):
@@ -175,15 +181,22 @@ async def predict(file: UploadFile = File(...)):
     temp_path = os.path.join(uploads_dir, file.filename)
 
     try:
+
         with open(temp_path, "wb") as f:
             shutil.copyfileobj(file.file, f)
 
         transcript = run_avsr_mp4(temp_path)
         return {"transcript": transcript}
+    
     except Exception as e:
+
         raise HTTPException(status_code=500, detail=str(e))
+    
     finally:
+        
         if os.path.exists(temp_path):
             os.remove(temp_path)
+
+
 
 
