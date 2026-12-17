@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+python-multipart
+pytorch-lightning
+sentencepiece
+soundfile
+omegaconf
+opencv-python-headless
+scikit-image
+gdown
