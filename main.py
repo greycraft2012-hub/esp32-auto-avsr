@@ -157,15 +157,19 @@ def run_avsr_mp4(mp4_path: str) -> str:
         if os.path.exists(wav_path):
             os.remove(wav_path)
 
-    # Align audio sample count strictly to video frames (640 samples per 25fps frame)
-    max_samples = video.shape[0] * 640
-    if len(audio_data) > max_samples:
-        audio_data = audio_data[:max_samples]
+    # 3. Strictly synchronize video frames and audio samples (640 samples per 25fps frame)
+    audio_frames = len(audio_data) // 640
+    min_frames = min(video.shape[0], audio_frames)
+    if min_frames == 0:
+        raise ValueError("Video or audio track is empty after alignment.")
+
+    video = video[:min_frames]
+    audio_data = audio_data[: min_frames * 640]
 
     audio = torch.tensor(audio_data).unsqueeze(-1)
     audio = audio_transform(audio)
 
-    # 3. Run combined Audio-Visual inference on GPU/CPU
+    # 4. Run combined Audio-Visual inference on GPU/CPU
     with torch.no_grad():
         transcript = modelmodule(video.to(device), audio.to(device))
     return transcript
@@ -181,22 +185,15 @@ async def predict(file: UploadFile = File(...)):
     temp_path = os.path.join(uploads_dir, file.filename)
 
     try:
-
         with open(temp_path, "wb") as f:
             shutil.copyfileobj(file.file, f)
 
         transcript = run_avsr_mp4(temp_path)
         return {"transcript": transcript}
-    
+
     except Exception as e:
-
         raise HTTPException(status_code=500, detail=str(e))
-    
-    finally:
 
+    finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
-
-
-
-
